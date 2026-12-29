@@ -1,0 +1,44 @@
+{
+  "id": "banlanx-light",
+  "name": "BanlanX подсветка",
+  "version": "1.4.3",
+  "description": "Управление BLE-лентами BanlanX SP621E, SP602E и CP602E: поиск, добавление, включение, выключение, яркость, цвет, отдельные каналы 1–4 у SP602E/CP602E и общие пресеты для одной или всех лент.",
+  "author": "local",
+  "kind": "rust",
+  "main": "banlanx-light",
+  "arch": "arm64",
+  "api": 1,
+  "category": "home",
+  "icon": "bolt",
+  "provides": [
+    "tools",
+    "commands"
+  ],
+  "permissions": [
+    "commands",
+    "tools"
+  ],
+  "min_core": "0.11.0",
+  "actions": [
+    {
+      "id": "list-lights",
+      "label": "Ленты"
+    },
+    {
+      "id": "presets",
+      "label": "Пресеты"
+    },
+    {
+      "id": "scan",
+      "label": "Найти ленты"
+    },
+    {
+      "id": "all-on",
+      "label": "Включить всё"
+    },
+    {
+      "id": "all-off",
+      "label": "Выключить всё"
+    }
+  ]
+}

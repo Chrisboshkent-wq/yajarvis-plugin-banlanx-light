@@ -1,0 +1,21 @@
+[package]
+name = "banlanx-light"
+version = "1.4.3"
+edition = "2024"
+publish = false
+
+[dependencies]
+jarvis-plugin-sdk = { git = "https://github.com/newfpv/YaJarvis", tag = "v0.11.7", features = ["process"] }
+serde = "1"
+tokio = { version = "1", default-features = false, features = ["rt", "macros", "sync", "time"] }
+zbus = { version = "6", default-features = false, features = ["tokio"] }
+
+# Станция: мало флеш-памяти, поэтому собираем максимально компактно.
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = true
+debug = false
+incremental = false
+panic = "abort"
