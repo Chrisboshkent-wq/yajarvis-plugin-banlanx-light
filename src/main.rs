@@ -560,7 +560,7 @@ fn name_stem(key: &str) -> String {
 }
 
 fn is_all_token(t: &str) -> bool {
-    matches!(t, "все" | "весь" | "вся" | "всю" | "всех" | "всем" | "всей")
+    matches!(t, "все" | "весь" | "вся" | "всю" | "всех" | "всем" | "всей" | "всего")
 }
 
 fn is_all(tokens: &[String]) -> bool {
@@ -574,35 +574,7 @@ fn generic_word(t: &str) -> bool {
         || matches!(t, "свет" | "света" | "свету" | "светом" | "свете" | "led" | "light" | "lights")
 }
 
-fn is_generic_light(tokens: &[String]) -> bool {
-    tokens.iter().any(|t| generic_word(t))
-}
 
-/// Фраза про «свет/подсветку» без названия конкретной ленты, но и без постороннего
-/// слова-цели («комната», «кухня», «спальня»): такое слово может относиться к другому
-/// плагину (например, розетке Xiaomi «подсветка комната»), поэтому не перехватываем.
-fn generic_phrase_is_clean(tokens: &[String]) -> bool {
-    const FILLER: &[&str] = &[
-        "пожалуйста", "немного", "чуть", "просто", "давай", "мне", "тут", "здесь", "и", "а",
-        "на", "в", "во", "по", "до", "же", "бы", "везде", "всюду", "яркость", "яркости",
-        "ярче", "поярче", "темнее", "потемнее", "процент", "процента", "процентов", "цвет",
-        "цвета", "режим", "режима",
-    ];
-    const ACTIONS: &[&str] = &[
-        "включ", "выключ", "вруб", "выруб", "зажг", "погас", "потуш", "отключ", "сделай",
-        "сделать", "поставь", "установи", "переключ", "смени", "сменить", "измени", "изменить",
-        "подними", "опусти", "прибавь", "убавь", "добавь",
-    ];
-    tokens.iter().all(|t| {
-        generic_word(t)
-            || is_all_token(t)
-            || FILLER.contains(&t.as_str())
-            || t.bytes().all(|b| b.is_ascii_digit())
-            || (t.len() == 6 && t.bytes().all(|b| b.is_ascii_hexdigit()))
-            || COLORS.iter().any(|(stem, _)| t.starts_with(stem))
-            || ACTIONS.iter().any(|a| t.starts_with(a))
-    })
-}
 
 fn collapse_doubles(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -903,9 +875,10 @@ fn parse_voice(text: &str, lights: &[Light]) -> Option<Request> {
         return None;
     }
     let mut targets = matches(&tokens, lights);
-    if targets.is_empty()
-        && (is_all(&tokens) || (is_generic_light(&tokens) && generic_phrase_is_clean(&tokens)))
-    {
+    // Общая команда без названия ленты действует на все ленты ТОЛЬКО при явном «всё/весь/все».
+    // Одиночное «подсветку/свет» может относиться к другому устройству (например, розетке
+    // Xiaomi Home «подсветка комната»), поэтому такие фразы не перехватываем.
+    if targets.is_empty() && is_all(&tokens) {
         targets = all_targets(lights);
     }
     if targets.is_empty() {
@@ -3361,14 +3334,15 @@ mod tests {
         let r = parse_voice("сделай подсветку стола синей", &l).unwrap();
         assert_eq!((pairs(&r), r.action), (vec![(0, 0xFF)], Action::Color(0, 60, 255)));
 
-        // Общие команды без названия по-прежнему действуют на все ленты (только выключение).
-        let r = parse_voice("выключи подсветку", &l).unwrap();
-        assert_eq!((pairs(&r), r.action), (vec![(0, 0xFF), (1, 0xFF), (2, 0xFF)], Action::Off));
-        let r = parse_voice("выключи всё", &l).unwrap();
-        assert_eq!((pairs(&r), r.action), (vec![(0, 0xFF), (1, 0xFF), (2, 0xFF)], Action::Off));
-        // Постороннее слово-цель («комната») не перехватываем: это может быть устройство другого плагина.
+        // Без явного «всё/весь» общая «подсветка» не перехватывается — её может обрабатывать другой плагин.
+        assert!(parse_voice("выключи подсветку", &l).is_none());
         assert!(parse_voice("включи подсветку комнаты", &l).is_none());
         assert!(parse_voice("включи свет в комнате", &l).is_none());
+        // А с явным «всё/весь» — действует на все ленты BanlanX.
+        let r = parse_voice("выключи всё", &l).unwrap();
+        assert_eq!((pairs(&r), r.action), (vec![(0, 0xFF), (1, 0xFF), (2, 0xFF)], Action::Off));
+        let r = parse_voice("выключи весь свет", &l).unwrap();
+        assert_eq!((pairs(&r), r.action), (vec![(0, 0xFF), (1, 0xFF), (2, 0xFF)], Action::Off));
         assert!(parse_tool(&json!({"device": "подсветка комнаты", "action": "off"}), &l, &[]).is_err());
 
         // Инструмент LLM: полное имя, короткое имя и «все».
@@ -3846,9 +3820,12 @@ mod tests {
     #[test]
     fn generic_voice_phrases_target_all_lights() {
         let l = lights();
-        let r = parse_voice("сделай подсветку синей", &l).unwrap();
+        // Без явного «весь/всё» — не наша цель.
+        assert!(parse_voice("сделай подсветку синей", &l).is_none());
+        assert!(parse_voice("яркость света 50", &l).is_none());
+        let r = parse_voice("сделай весь свет синим", &l).unwrap();
         assert_eq!((pairs(&r), r.action), (vec![(0, 0xFF), (1, 0xFF), (2, 0xFF)], Action::Color(0, 60, 255)));
-        let r = parse_voice("яркость света 50", &l).unwrap();
+        let r = parse_voice("яркость всего света 50", &l).unwrap();
         assert_eq!((pairs(&r), r.action), (vec![(0, 0xFF), (1, 0xFF), (2, 0xFF)], Action::Brightness(50)));
     }
 
