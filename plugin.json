@@ -1,7 +1,7 @@
 {
   "id": "banlanx-light",
   "name": "BanlanX подсветка",
-  "version": "1.4.5",
+  "version": "1.4.6",
   "description": "Управление BLE-лентами BanlanX SP621E, SP602E и CP602E: поиск, добавление, включение, выключение, яркость, цвет, отдельные каналы 1–4 у SP602E/CP602E и общие пресеты для одной или всех лент.",
   "author": "local",
   "kind": "rust",

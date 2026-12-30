@@ -22,7 +22,7 @@ const DEVICE: &str = "org.bluez.Device1";
 const GATT_CHRC: &str = "org.bluez.GattCharacteristic1";
 const QUICK: Duration = Duration::from_millis(1600);
 const CMD_WAIT: Duration = Duration::from_millis(1400);
-const TOOL_WAIT: Duration = Duration::from_millis(13_200);
+const TOOL_WAIT: Duration = Duration::from_millis(14_000);
 const ACTION_WAIT: Duration = Duration::from_millis(18_500);
 
 type Props = HashMap<String, OwnedVariant>;
@@ -33,7 +33,9 @@ static BRIGHT: LazyLock<Mutex<HashMap<String, u8>>> = LazyLock::new(|| Mutex::ne
 static LAST_USED: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Сколько секунд держать BLE-соединение с контроллерами после последней команды.
-const SESSION_IDLE: Duration = Duration::from_secs(120);
+/// 30 минут: повторные команды идут без переподключения, а 602-й не тратит время на новый
+/// Connect (его повторное подключение после разрыва бывает медленным).
+const SESSION_IDLE: Duration = Duration::from_secs(1800);
 
 fn touch_session(mac: &str) {
     if let Ok(mut sessions) = LAST_USED.lock() {
@@ -86,6 +88,10 @@ fn is_connection_lost(error: &str) -> bool {
         || e.contains("не готов")
         || e.contains("не ответил вовремя")
         || e.contains("сервис управления ffe1")
+        || e.contains("inprogress")
+        || e.contains("already")
+        || e.contains("busy")
+        || e.contains("уже идёт")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1324,6 +1330,9 @@ impl Bus {
             }
         }
         let _ = self.call(adapter, ADAPTER, "StopDiscovery", &(), QUICK).await;
+        // Даём адаптеру завершить остановку сканирования: иначе первый же Connect сразу
+        // после StopDiscovery нередко срывается с le-connection-abort-by-local.
+        sleep(Duration::from_millis(220)).await;
         // Не перечитываем объекты после StopDiscovery: BlueZ может успеть убрать только что
         // найденное неспаренное устройство из кэша, и ensure_device вернул бы «не найден».
         Ok(objs)
@@ -1357,6 +1366,36 @@ impl Bus {
         }
     }
 
+    async fn wait_disconnected(&self, path: &str, wait: Duration) -> bool {
+        let until = Instant::now() + wait;
+        loop {
+            if let Ok(objs) = self.objects().await {
+                match props_by_path(&objs, path) {
+                    None => return true,
+                    Some(props) if !flag(props, "Connected") => return true,
+                    _ => {}
+                }
+            }
+            if Instant::now() >= until {
+                return false;
+            }
+            sleep(Duration::from_millis(120)).await;
+        }
+    }
+
+    async fn wait_services(&self, path: &str, wait: Duration) -> bool {
+        let until = Instant::now() + wait;
+        loop {
+            if self.services_resolved(path).await {
+                return true;
+            }
+            if Instant::now() >= until {
+                return false;
+            }
+            sleep(Duration::from_millis(150)).await;
+        }
+    }
+
     async fn services_resolved(&self, path: &str) -> bool {
         self.objects()
             .await
@@ -1366,11 +1405,11 @@ impl Bus {
     }
 
     async fn connect_device(&self, path: &str) -> Result<(), String> {
-        match self.call(path, DEVICE, "Connect", &(), Duration::from_secs(10)).await {
+        match self.call(path, DEVICE, "Connect", &(), Duration::from_secs(6)).await {
             Ok(_) => Ok(()),
             Err(e) if e == "timeout" => {
                 // Вызов BlueZ мог завершиться уже после нашего таймаута — проверяем связь.
-                if self.wait_connected(path, Duration::from_millis(3000)).await {
+                if self.wait_connected(path, Duration::from_millis(1200)).await {
                     Ok(())
                 } else {
                     Err(e)
@@ -1439,41 +1478,62 @@ impl Bus {
     }
 
     async fn write_frame(&self, chp: &str, flags: &[String], bytes: Vec<u8>) -> Result<(), String> {
-        // UniLED для SP60xE пишет только с подтверждением (Write With Response):
-        // вариант без ответа у этих контроллеров ненадёжен. Если характеристика
-        // поддерживает только command, используем его как запасной вариант.
+        // Пишем с подтверждением (request), если характеристика это умеет; иначе — command.
+        // При таймауте не повторяем на той же характеристике: BlueZ оставит операцию
+        // висеть до разрыва связи, и следующие WriteValue будут получать InProgress.
         let modes = write_modes(flags);
         let mut last = String::new();
         for mode in modes {
-            for attempt in 0..4u64 {
+            for attempt in 0..2u64 {
                 let mut opts: HashMap<String, Variant<'_>> = HashMap::new();
                 opts.insert("type".into(), Variant::from(mode));
-                match self.call(chp, GATT_CHRC, "WriteValue", &(bytes.clone(), opts), Duration::from_secs(4)).await {
+                match self
+                    .call(chp, GATT_CHRC, "WriteValue", &(bytes.clone(), opts), Duration::from_secs(4))
+                    .await
+                {
                     Ok(_) => return Ok(()),
                     Err(e) => {
                         let low = e.to_ascii_lowercase();
+                        if low.contains("timeout") || low.contains("timed out") {
+                            return Err("timeout".into());
+                        }
                         let busy = low.contains("inprogress") || low.contains("already") || low.contains("busy");
                         last = e;
-                        if busy && attempt < 3 {
-                            // StartNotify/Connect в BlueZ ещё может завершаться — ждём и повторяем.
-                            sleep(Duration::from_millis(350 + attempt * 450)).await;
+                        if busy && attempt == 0 {
+                            sleep(Duration::from_millis(150)).await;
                             continue;
                         }
                         break;
                     }
                 }
             }
+            if !last.is_empty() {
+                let low = last.to_ascii_lowercase();
+                if !(low.contains("inprogress") || low.contains("already") || low.contains("busy")) {
+                    break;
+                }
+            }
         }
         Err(last)
     }
 
-    async fn connect_ready(&self, adapter: &str, mac: &str) -> Result<String, String> {
+    async fn connect_ready(&self, adapter: &str, mac: &str, model: Model) -> Result<String, String> {
         let Some((mut dpath, dev_props)) = self.ensure_device(adapter, mac).await? else {
             return Err(
                 "контроллер не найден рядом. Проверьте, что лента включена в сеть, и закройте приложение BanlanX на телефоне."
                     .into(),
             );
         };
+        // Помечаем контроллер доверенным (Trusted): тогда BlueZ сохраняет устройство и его
+        // GATT-базу между сессиями, и следующие команды не требуют повторного поиска и
+        // повторного разрешения сервисов (у SP602E свежее разрешение GATT — отдельная боль).
+        if !flag(&dev_props, "Trusted")
+            && let Err(e) = self.set(&dpath, DEVICE, "Trusted", true.into()).await
+        {
+            eprintln!("banlanx-light: {mac}: не удалось установить Trusted: {e}");
+        }
+        // Есть ли в BlueZ уже закэшированная GATT-база этого устройства (характеристика ffe1).
+        let had_gatt = matches!(self.char_path(&dpath).await, Ok(Some(_)));
         // Сессию держим открытой: если BlueZ сообщает Connected, переподключаться не нужно.
         if flag(&dev_props, "Connected") {
             return Ok(dpath);
@@ -1481,7 +1541,7 @@ impl Bus {
 
         let mut connected = false;
         let mut last_err = String::new();
-        for attempt in 0..3 {
+        for attempt in 0..5 {
             match self.connect_device(&dpath).await {
                 Ok(()) => {
                     connected = true;
@@ -1490,18 +1550,27 @@ impl Bus {
                 Err(e) => {
                     eprintln!("banlanx-light: {mac}: попытка подключения {} не удалась: {e}", attempt + 1);
                     last_err = e;
-                    if attempt == 2 {
+                    if attempt == 4 {
                         break;
                     }
-                    let _ = self.call(&dpath, DEVICE, "Disconnect", &(), QUICK).await;
-                    sleep(Duration::from_millis(350 + attempt as u64 * 450)).await;
-                    let _ = self.discover(adapter, Duration::from_millis(2200), |_| false).await;
-                    if let Ok(objs) = self.objects().await
-                        && let Some((p, _)) = find_device(&objs, mac)
-                    {
-                        dpath = p;
+                    // Не запускаем полный поиск на каждую неудачу: обычно это кратковременный
+                    // le-connection-abort-by-local (контроллер ещё не готов после разрыва),
+                    // и достаточно повторить Connect после паузы.
+                    sleep(Duration::from_millis(600 + attempt as u64 * 400)).await;
+                    let still_known = self.objects().await.ok().and_then(|objs| find_device(&objs, mac)).is_some();
+                    if !still_known {
+                        let _ = self.discover(adapter, Duration::from_millis(2500), |o| find_device(o, mac).is_some()).await;
+                        if let Ok(objs) = self.objects().await
+                            && let Some((p, props)) = find_device(&objs, mac)
+                        {
+                            dpath = p;
+                            if flag(&props, "Connected") {
+                                connected = true;
+                                break;
+                            }
+                        }
                     }
-                    if self.wait_connected(&dpath, Duration::from_millis(400)).await {
+                    if self.wait_connected(&dpath, Duration::from_millis(150)).await {
                         connected = true;
                         break;
                     }
@@ -1511,6 +1580,39 @@ impl Bus {
         if !connected {
             let _ = self.call(&dpath, DEVICE, "Disconnect", &(), QUICK).await;
             return Err(friendly(&last_err));
+        }
+        // Особенность SP602E/CP602E: на первом подключении после свежего GATT-обнаружения
+        // BlueZ зависает на WriteValue с типом request (до таймаута), а после переподключения
+        // с уже закэшированной GATT-базой запись проходит штатно. Делаем один прогрев:
+        // дожидаемся разрешения сервисов, отключаемся и подключаемся заново.
+        if model == Model::Sp602e && !had_gatt {
+            let _ = self.wait_services(&dpath, Duration::from_millis(3000)).await;
+            let _ = self.call(&dpath, DEVICE, "Disconnect", &(), Duration::from_secs(6)).await;
+            let _ = self.wait_disconnected(&dpath, Duration::from_secs(3)).await;
+            sleep(Duration::from_millis(700)).await;
+            let mut again = false;
+            for attempt in 0..5 {
+                match self.connect_device(&dpath).await {
+                    Ok(()) => {
+                        again = true;
+                        break;
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "banlanx-light: {mac}: переподключение SP60xE {} не удалось: {e}",
+                            attempt + 1
+                        );
+                        if attempt < 4 {
+                            sleep(Duration::from_millis(500 + attempt as u64 * 400)).await;
+                        }
+                    }
+                }
+            }
+            if !again && !self.wait_connected(&dpath, Duration::from_millis(600)).await {
+                return Err("не удалось переподключиться к контроллеру SP60xE. Повторите команду.".into());
+            }
+            let _ = self.wait_services(&dpath, Duration::from_millis(3000)).await;
+            eprintln!("banlanx-light: {mac}: SP60xE — прогрел GATT переподключением");
         }
         eprintln!("banlanx-light: {mac}: подключено, удерживаю связь {} с после последней команды", SESSION_IDLE.as_secs());
         Ok(dpath)
@@ -1536,8 +1638,8 @@ impl Bus {
             return Err("контроллер подключился, но сервис управления ffe1 не найден.".into());
         };
         let is_sp60 = light.model == Model::Sp602e;
-        // У SP602E/CP602E StartNotify на ffe1 на BlueZ Станции часто зависает и блокирует
-        // последующую запись (InProgress), а для команд Write With Response уведомления не нужны.
+        // У SP602E/CP602E StartNotify на ffe1 на BlueZ Станции зависает и блокирует запись,
+        // а для команд Write With Response уведомления не нужны.
         if !is_sp60 {
             self.start_notify(&chp, &flags).await;
         }
@@ -1548,24 +1650,19 @@ impl Bus {
         for (idx, frame) in frames.into_iter().enumerate() {
             self.write_frame(&chp, &flags, frame).await.map_err(|e| friendly(&e))?;
             if idx + 1 < total {
-                // UniLED выдерживает 0.4 с между командами SP60xE.
+                // Между кадрами SP60xE небольшая пауза: запись идёт с подтверждением,
+                // пауза нужна лишь чтобы контроллер успел применить предыдущий кадр.
                 let gap = if is_sp60 {
-                    if idx == 0 { 800 } else { 500 }
+                    if idx == 0 { 180 } else { 120 }
                 } else {
                     45
                 };
                 sleep(Duration::from_millis(gap)).await;
             }
         }
-        if is_sp60 {
-            sleep(Duration::from_millis(400)).await;
-            if let Err(e) = self.write_frame(&chp, &flags, vec![0x88, 0x8F, 0x00]).await {
-                eprintln!("banlanx-light: запрос состояния SP60xE: {e}");
-            }
-            sleep(Duration::from_millis(700)).await;
-        } else {
-            sleep(Duration::from_millis(120)).await;
-        }
+        // Запрос состояния 88 8F 00 для SP60xE не отправляем: плагин не подписан на
+        // уведомления SP60xE и всё равно не читает ответ, а лишняя запись тормозит команду.
+        sleep(Duration::from_millis(if is_sp60 { 80 } else { 120 })).await;
         if let Some(pct) = new_brightness {
             set_brightness(&bright_key, pct);
         }
@@ -1575,7 +1672,7 @@ impl Bus {
     async fn apply(&self, adapter: &str, light: &Light, mask: u8, action: Action) -> Result<(), String> {
         let mac = light.mac.clone();
         for attempt in 0..2 {
-            let dpath = self.connect_ready(adapter, &mac).await?;
+            let dpath = self.connect_ready(adapter, &mac, light.model).await?;
             match self.apply_connected(&dpath, light, mask, action).await {
                 Ok(()) => {
                     touch_session(&mac);
@@ -1585,8 +1682,10 @@ impl Bus {
                 Err(e) => {
                     if attempt == 0 && is_connection_lost(&e) {
                         eprintln!("banlanx-light: {}: связь потеряна ({e}), переподключаюсь…", light.name);
-                        let _ = self.call(&dpath, DEVICE, "Disconnect", &(), QUICK).await;
-                        sleep(Duration::from_millis(500)).await;
+                        // Даём BlueZ завершить разрыв, чтобы зависшая GATT-операция сбросилась.
+                        let _ = self.call(&dpath, DEVICE, "Disconnect", &(), Duration::from_secs(6)).await;
+                        let _ = self.wait_disconnected(&dpath, Duration::from_secs(3)).await;
+                        sleep(Duration::from_millis(800)).await;
                         continue;
                     }
                     touch_session(&mac);
@@ -1855,7 +1954,12 @@ async fn run_request(lights: Arc<RwLock<Vec<Light>>>, req: Request) -> Result<St
     let adapter = bus.ensure_adapter().await?;
     let mut ok = Vec::new();
     let mut fail = Vec::new();
-    for (light, mask, display) in &targets {
+    // Сначала быстрые SP621E, затем SP602E/CP602E: если 602-й подключается дольше,
+    // остальные ленты уже переключатся, не дожидаясь его.
+    let mut order: Vec<usize> = (0..targets.len()).collect();
+    order.sort_by_key(|&i| matches!(targets[i].0.model, Model::Sp602e));
+    for i in order {
+        let (light, mask, display) = &targets[i];
         match bus.apply(&adapter, light, *mask, req.action).await {
             Ok(()) => ok.push(display.clone()),
             Err(e) => {
